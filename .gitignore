@@ -1,7 +1,31 @@
+# Python
 .venv/
+venv/
 __pycache__/
-*.pyc
+*.py[cod]
+*.egg-info/
+
+# Environment and secrets
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+credentials/
+
+# Backups
+*.bak
+*.backup*
+*.old
+
+# Logs and temporary files
+*.log
+tmp/
+temp/
 .pytest_cache/
-*.bak*
-*.backup
+.mypy_cache/
+
+# IDE
+.vscode/
+.idea/
