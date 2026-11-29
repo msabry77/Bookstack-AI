@@ -107,6 +107,42 @@ def get_existing_document(
 
     finally:
         connection.close()
+def deactivate_empty_document(bookstack_page_id: int) -> bool:
+    """
+    Deactivate an indexed document when its published page is confirmed
+    to contain genuinely empty HTML.
+
+    Retain the document and chunks for audit/history.
+    """
+
+    connection = get_db_connection()
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE documents
+                SET
+                    is_active = 0,
+                    missing_scan_count = 0,
+                    deactivated_at = CURRENT_TIMESTAMP(6)
+                WHERE bookstack_page_id = %s
+                  AND is_active = 1
+                """,
+                (bookstack_page_id,),
+            )
+
+            deactivated = cursor.rowcount == 1
+
+        connection.commit()
+        return deactivated
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
 
 def update_document_metadata(
     bookstack_page_id: int,
@@ -146,7 +182,10 @@ def update_document_metadata(
                     bookstack_book_id = %s,
                     bookstack_chapter_id = %s,
                     book_slug = %s,
-                    revision_count = %s
+                    revision_count = %s,
+                    is_active = 1,
+                    missing_scan_count = 0,
+                    deactivated_at = NULL
                 WHERE bookstack_page_id = %s
                 """,
                 (
@@ -249,6 +288,9 @@ def save_document_with_chunks(
                     bookstack_chapter_id = VALUES(bookstack_chapter_id),
                     book_slug = VALUES(book_slug),
                     revision_count = VALUES(revision_count),
+                    is_active = 1,
+                    missing_scan_count = 0,
+                    deactivated_at = NULL,
                     indexed_at = CURRENT_TIMESTAMP(6)
                 """,
                 (
@@ -699,18 +741,19 @@ async def list_all_bookstack_pages(
     batch_size: int = 100,
 ) -> list[dict[str, Any]]:
     """
-    Retrieve all BookStack pages through the paginated MCP listing tool.
+    Retrieve and validate the complete BookStack page listing.
 
-    This only retrieves page listing records. It does not read full page
-    bodies, generate embeddings, or write anything to MariaDB.
+    An incomplete or inconsistent listing raises an exception. Callers
+    must never treat a failed listing as an empty or complete index.
     """
 
     if not 1 <= batch_size <= 100:
         raise ValueError("batch_size must be between 1 and 100")
 
     pages: list[dict[str, Any]] = []
-    offset = 0
     seen_ids: set[int] = set()
+    offset = 0
+    expected_total: int | None = None
 
     while True:
         result = await mcp.call_tool(
@@ -722,31 +765,119 @@ async def list_all_bookstack_pages(
             },
         )
 
-        batch, metadata = extract_list_data(result)
+        if not isinstance(result, dict) or result.get("isError"):
+            raise RuntimeError(
+                f"MCP page listing failed at offset {offset}"
+            )
 
-        if not batch:
-            break
+        structured = result.get("structuredContent")
 
-        for page in batch:
-            page_id = page.get("id")
+        if not isinstance(structured, dict):
+            raise RuntimeError(
+                f"MCP returned no valid structured response at offset {offset}"
+            )
 
-            if isinstance(page_id, int):
-                if page_id in seen_ids:
-                    continue
+        if structured.get("success") is not True:
+            raise RuntimeError(
+                f"MCP did not confirm listing success at offset {offset}"
+            )
 
-                seen_ids.add(page_id)
+        if structured.get("entity_type") != "pages":
+            raise RuntimeError(
+                f"Expected pages listing, received "
+                f"{structured.get('entity_type')!r}"
+            )
 
-            pages.append(page)
+        metadata = structured.get("metadata")
+        data = structured.get("data")
+
+        if not isinstance(metadata, dict):
+            raise RuntimeError("MCP listing metadata is missing or invalid")
+
+        if metadata.get("offset") != offset:
+            raise RuntimeError(
+                f"Unexpected pagination offset: "
+                f"expected {offset}, received {metadata.get('offset')!r}"
+            )
 
         total = metadata.get("total")
 
-        if isinstance(total, int) and len(pages) >= total:
-            break
+        if (
+            not isinstance(total, int)
+            or isinstance(total, bool)
+            or total < 0
+        ):
+            raise RuntimeError("MCP returned an invalid total page count")
 
-        if len(batch) < batch_size:
+        if expected_total is None:
+            expected_total = total
+        elif total != expected_total:
+            raise RuntimeError(
+                f"Page total changed during listing: "
+                f"{expected_total} to {total}"
+            )
+
+        if not isinstance(data, dict):
+            raise RuntimeError("MCP listing data is missing or invalid")
+
+        batch = data.get("data")
+        nested_total = data.get("total")
+
+        if not isinstance(batch, list):
+            raise RuntimeError("MCP page records are missing or invalid")
+
+        if nested_total != expected_total:
+            raise RuntimeError(
+                "MCP listing totals disagree between metadata and data"
+            )
+
+        if len(batch) > batch_size:
+            raise RuntimeError("MCP returned more records than requested")
+
+        remaining = expected_total - len(pages)
+
+        if len(batch) > remaining:
+            raise RuntimeError("MCP returned more pages than its reported total")
+
+        if not batch and remaining > 0:
+            raise RuntimeError(
+                f"MCP returned an empty batch before listing completion "
+                f"({len(pages)}/{expected_total})"
+            )
+
+        for page in batch:
+            if not isinstance(page, dict):
+                raise RuntimeError("MCP returned an invalid page record")
+
+            page_id = page.get("id")
+
+            if (
+                not isinstance(page_id, int)
+                or isinstance(page_id, bool)
+                or page_id <= 0
+            ):
+                raise RuntimeError(
+                    f"MCP returned an invalid page ID: {page_id!r}"
+                )
+
+            if page_id in seen_ids:
+                raise RuntimeError(
+                    f"MCP returned duplicate page ID: {page_id}"
+                )
+
+            seen_ids.add(page_id)
+            pages.append(page)
+
+        if len(pages) == expected_total:
             break
 
         offset += len(batch)
+
+    if len(pages) != expected_total:
+        raise RuntimeError(
+            f"Incomplete BookStack listing: "
+            f"received {len(pages)} of {expected_total} pages"
+        )
 
     return pages
 
@@ -882,7 +1013,12 @@ async def read_page(
     mcp: MCPClient,
     page_id: int,
 ) -> dict[str, Any]:
-    """Read the complete BookStack page."""
+    """
+    Read and validate a complete BookStack page.
+
+    Failed, malformed, or mismatched responses raise an exception.
+    They must never be interpreted as unpublished or empty pages.
+    """
 
     result = await mcp.call_tool(
         "bookstack_content_crud",
@@ -892,7 +1028,55 @@ async def read_page(
         },
     )
 
-    return extract_page_data(result)
+    if not isinstance(result, dict) or result.get("isError"):
+        raise RuntimeError(
+            f"MCP failed to read BookStack page {page_id}"
+        )
+
+    structured = result.get("structuredContent")
+
+    if not isinstance(structured, dict):
+        raise RuntimeError(
+            f"MCP returned no valid structured response for page {page_id}"
+        )
+
+    if structured.get("success") is not True:
+        raise RuntimeError(
+            f"MCP did not confirm successful read of page {page_id}"
+        )
+
+    if structured.get("operation") != "read":
+        raise RuntimeError(
+            f"Unexpected MCP operation for page {page_id}: "
+            f"{structured.get('operation')!r}"
+        )
+
+    if structured.get("entity_type") != "page":
+        raise RuntimeError(
+            f"Expected a page response for {page_id}, received "
+            f"{structured.get('entity_type')!r}"
+        )
+
+    page = structured.get("data")
+
+    if not isinstance(page, dict):
+        raise RuntimeError(
+            f"MCP returned invalid page data for page {page_id}"
+        )
+
+    returned_id = page.get("id")
+
+    if (
+        not isinstance(returned_id, int)
+        or isinstance(returned_id, bool)
+        or returned_id != page_id
+    ):
+        raise RuntimeError(
+            f"MCP returned a mismatched page ID for {page_id}: "
+            f"{returned_id!r}"
+        )
+
+    return page
 
 
 def create_openai_client() -> AzureOpenAI:
@@ -1026,6 +1210,7 @@ def search_similar_chunks(
                 FROM chunks c
                 INNER JOIN documents d
                     ON d.id = c.document_id
+                WHERE d.is_active = 1
                 ORDER BY distance ASC
                 LIMIT %s
                 """,
@@ -1054,8 +1239,9 @@ def search_similar_chunks(
                 FROM chunks c
                 INNER JOIN documents d
                     ON d.id = c.document_id
-                WHERE MATCH(c.chunk_text)
-                    AGAINST (%s IN NATURAL LANGUAGE MODE)
+                WHERE d.is_active = 1
+                    AND MATCH(c.chunk_text)
+                        AGAINST (%s IN NATURAL LANGUAGE MODE)
                 ORDER BY relevance DESC
                 LIMIT %s
                 """,
@@ -1130,7 +1316,8 @@ def search_similar_chunks(
                     FROM chunks c
                     INNER JOIN documents d
                         ON d.id = c.document_id
-                    WHERE ({' OR '.join(where_parts)})
+                    WHERE d.is_active = 1
+                        AND ({' OR '.join(where_parts)})
                     ORDER BY exact_matches DESC
                     LIMIT %s
                 """
@@ -1229,14 +1416,261 @@ def search_similar_chunks(
         connection.close()
 
 
+
+
+def acquire_sync_lock():
+    """
+    Acquire a MariaDB advisory lock to prevent overlapping index runs.
+
+    The returned connection must remain open until release_sync_lock().
+    """
+
+    connection = get_db_connection()
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT GET_LOCK(%s, 0) AS acquired",
+                ("bookstack_ai_sync",),
+            )
+            result = cursor.fetchone()
+
+        if not result or result.get("acquired") != 1:
+            connection.close()
+            return None
+
+        return connection
+
+    except Exception:
+        connection.close()
+        raise
+
+
+def release_sync_lock(connection) -> None:
+    """Release the advisory lock and close its connection."""
+
+    if connection is None:
+        return
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT RELEASE_LOCK(%s)",
+                ("bookstack_ai_sync",),
+            )
+        connection.commit()
+    except Exception as exc:
+        print(f"WARNING: Could not release sync lock cleanly: {exc}")
+    finally:
+        connection.close()
+
+
+def create_sync_run() -> int:
+    """Create a synchronization history record."""
+
+    connection = get_db_connection()
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO sync_runs (status)
+                VALUES ('running')
+                """
+            )
+            run_id = cursor.lastrowid
+
+        connection.commit()
+        return int(run_id)
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
+def finish_sync_run(
+    run_id: int,
+    status: str,
+    stats: dict[str, Any],
+) -> None:
+    """Persist final synchronization statistics."""
+
+    if status not in {"completed", "partial", "failed"}:
+        raise ValueError(f"Invalid sync status: {status}")
+
+    errors = stats.get("errors", [])
+    error_summary = (
+        json.dumps(errors, ensure_ascii=False)[:60000]
+        if errors
+        else None
+    )
+
+    connection = get_db_connection()
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE sync_runs
+                SET
+                    finished_at = CURRENT_TIMESTAMP(6),
+                    status = %s,
+                    pages_discovered = %s,
+                    indexed_count = %s,
+                    unchanged_count = %s,
+                    metadata_updated_count = %s,
+                    skipped_count = %s,
+                    failed_count = %s,
+                    deactivated_count = %s,
+                    error_summary = %s
+                WHERE id = %s
+                """,
+                (
+                    status,
+                    stats["total"],
+                    stats["indexed"],
+                    stats["unchanged"],
+                    stats["metadata_updated"],
+                    stats["skipped"],
+                    stats["failed"],
+                    stats["deactivated"],
+                    error_summary,
+                    run_id,
+                ),
+            )
+
+            if cursor.rowcount != 1:
+                raise RuntimeError(
+                    f"Could not finalize sync run {run_id}"
+                )
+
+        connection.commit()
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
+def reset_missing_scan_counts() -> None:
+    """
+    Break the consecutive-complete-scan sequence after an incomplete run.
+    """
+
+    connection = get_db_connection()
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE documents
+                SET missing_scan_count = 0
+                WHERE is_active = 1
+                  AND missing_scan_count <> 0
+                """
+            )
+
+        connection.commit()
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
+def reconcile_missing_pages(
+    published_page_ids: set[int],
+) -> int:
+    """
+    Increment missing counters and deactivate after two complete scans.
+
+    Documents and chunks are retained. Only lifecycle fields are changed.
+    """
+
+    connection = get_db_connection()
+
+    try:
+        with connection.cursor() as cursor:
+            if not published_page_ids:
+                cursor.execute(
+                    """
+                    SELECT COUNT(*) AS active_count
+                    FROM documents
+                    WHERE is_active = 1
+                    """
+                )
+                active_count = cursor.fetchone()["active_count"]
+
+                if active_count > 0:
+                    raise RuntimeError(
+                        "Refusing missing-page reconciliation: "
+                        "zero published pages were discovered while "
+                        f"{active_count} indexed documents remain active."
+                    )
+
+            if published_page_ids:
+                placeholders = ", ".join(
+                    ["%s"] * len(published_page_ids)
+                )
+                exclusion = (
+                    f"bookstack_page_id NOT IN ({placeholders})"
+                )
+                parameters = tuple(sorted(published_page_ids))
+            else:
+                exclusion = "1 = 1"
+                parameters = ()
+
+            cursor.execute(
+                f"""
+                UPDATE documents
+                SET missing_scan_count = missing_scan_count + 1
+                WHERE is_active = 1
+                  AND {exclusion}
+                """,
+                parameters,
+            )
+
+            cursor.execute(
+                f"""
+                UPDATE documents
+                SET
+                    is_active = 0,
+                    deactivated_at = CURRENT_TIMESTAMP(6)
+                WHERE is_active = 1
+                  AND missing_scan_count >= 2
+                  AND {exclusion}
+                """,
+                parameters,
+            )
+
+            deactivated_count = cursor.rowcount
+
+        connection.commit()
+        return int(deactivated_count)
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
 async def index_bookstack_pages() -> dict[str, Any]:
     """
-    Index published BookStack pages and synchronize their metadata.
+    Synchronize BookStack pages with the RAG index.
 
-    Unchanged page content does not trigger embedding generation.
+    Missing documents are deactivated only after two consecutive
+    complete scans. Incomplete scans reset missing counters and never
+    perform missing-page reconciliation.
     """
-
-    mcp = MCPClient(MCP_URL)
 
     stats = {
         "total": 0,
@@ -1245,151 +1679,259 @@ async def index_bookstack_pages() -> dict[str, Any]:
         "metadata_updated": 0,
         "skipped": 0,
         "failed": 0,
+        "deactivated": 0,
         "errors": [],
+        "status": "failed",
     }
 
-    pages = await list_all_bookstack_pages(mcp)
-    stats["total"] = len(pages)
+    lock_connection = acquire_sync_lock()
 
-    for page in pages:
-        page_id = page.get("id")
+    if lock_connection is None:
+        stats["status"] = "skipped"
+        stats["errors"].append({
+            "page_id": None,
+            "error": "Another synchronization run already holds the lock.",
+        })
+        print("Synchronization skipped: another run is active.")
+        return stats
 
-        try:
-            if not page_id:
-                stats["skipped"] += 1
-                continue
+    run_id = None
+    final_status = "failed"
 
-            if page.get("draft") or page.get("template"):
-                stats["skipped"] += 1
-                continue
+    try:
+        run_id = create_sync_run()
 
-            full_page = await read_page(mcp, int(page_id))
+        mcp = MCPClient(MCP_URL)
+        pages = await list_all_bookstack_pages(mcp)
+        stats["total"] = len(pages)
 
-            if full_page.get("draft") or full_page.get("template"):
-                stats["skipped"] += 1
-                continue
+        published_page_ids: set[int] = set()
+        scan_complete = True
 
-            # Prefer full-page metadata, falling back to listing metadata.
-            title = (
-                full_page.get("name")
-                or page.get("name")
-                or f"BookStack Page {page_id}"
-            )
+        for page in pages:
+            page_id = page["id"]
 
-            slug = full_page.get("slug") or page.get("slug")
+            try:
+                # Read every listed page, including possible drafts/templates.
+                # The full read is authoritative for publication status.
+                full_page = await read_page(mcp, page_id)
 
-            url = (
-                f"https://wiki.progressiosolutions.com/pages/{slug}"
-                if slug
-                else ""
-            )
+                if full_page.get("draft") or full_page.get("template"):
+                    stats["skipped"] += 1
+                    print(
+                        f"Skipping confirmed unpublished page {page_id}"
+                    )
+                    continue
 
-            source_updated_at = (
-                full_page.get("updated_at")
-                or page.get("updated_at")
-            )
+                published_page_ids.add(page_id)
 
-            bookstack_book_id = (
-                full_page.get("book_id")
-                or page.get("book_id")
-            )
+                title = (
+                    full_page.get("name")
+                    or page.get("name")
+                    or f"BookStack Page {page_id}"
+                )
 
-            bookstack_chapter_id = (
-                full_page.get("chapter_id")
-                or page.get("chapter_id")
-            )
+                slug = full_page.get("slug") or page.get("slug")
 
-            book_slug = (
-                full_page.get("book_slug")
-                or page.get("book_slug")
-            )
+                url = (
+                    f"https://wiki.progressiosolutions.com/pages/{slug}"
+                    if slug
+                    else ""
+                )
 
-            revision_count = (
-                full_page.get("revision_count")
-                if full_page.get("revision_count") is not None
-                else page.get("revision_count")
-            )
+                source_updated_at = (
+                    full_page.get("updated_at")
+                    or page.get("updated_at")
+                )
 
-            # Extract and clean the page HTML.
-            html = full_page.get("html") or ""
+                bookstack_book_id = (
+                    full_page.get("book_id")
+                    or page.get("book_id")
+                )
 
-            if not html.strip():
-                stats["skipped"] += 1
-                continue
+                bookstack_chapter_id = (
+                    full_page.get("chapter_id")
+                    or page.get("chapter_id")
+                )
 
-            cleaned_text = clean_html(html)
+                book_slug = (
+                    full_page.get("book_slug")
+                    or page.get("book_slug")
+                )
 
-            if not cleaned_text:
-                stats["skipped"] += 1
-                continue
+                revision_count = (
+                    full_page.get("revision_count")
+                    if full_page.get("revision_count") is not None
+                    else page.get("revision_count")
+                )
 
-            content_hash = calculate_content_hash(cleaned_text)
-            existing = get_existing_document(int(page_id))
+                html = full_page.get("html")
 
-            if existing and existing["content_hash"] == content_hash:
-                # Update metadata only; preserve existing chunks and embeddings.
-                metadata_exists = update_document_metadata(
-                    bookstack_page_id=int(page_id),
+                if not isinstance(html, str):
+                    stats["skipped"] += 1
+                    scan_complete = False
+                    stats["errors"].append({
+                        "page_id": page_id,
+                        "error": "Published page returned invalid HTML data.",
+                    })
+                    continue
+
+                if not html.strip():
+                    # A published page with genuinely empty HTML is valid.
+                    # Keep it in the published-page set, but deactivate any
+                    # previously indexed content for this page.
+                    stats["skipped"] += 1
+
+                    if deactivate_empty_document(page_id):
+                        stats["deactivated"] += 1
+                        print(
+                            f"Deactivated previously indexed empty page {page_id}"
+                        )
+
+                    continue
+
+                cleaned_text = clean_html(html)
+
+                if not cleaned_text:
+                    stats["skipped"] += 1
+                    scan_complete = False
+                    stats["errors"].append({
+                        "page_id": page_id,
+                        "error": "Published page produced no searchable text.",
+                    })
+                    continue
+
+                content_hash = calculate_content_hash(cleaned_text)
+                existing = get_existing_document(page_id)
+
+                if (
+                    existing
+                    and existing["content_hash"] == content_hash
+                ):
+                    metadata_exists = update_document_metadata(
+                        bookstack_page_id=page_id,
+                        title=title,
+                        slug=slug,
+                        url=url,
+                        source_updated_at=source_updated_at,
+                        bookstack_book_id=bookstack_book_id,
+                        bookstack_chapter_id=bookstack_chapter_id,
+                        book_slug=book_slug,
+                        revision_count=revision_count,
+                    )
+
+                    if not metadata_exists:
+                        raise RuntimeError(
+                            "Document disappeared during metadata synchronization."
+                        )
+
+                    stats["unchanged"] += 1
+                    stats["metadata_updated"] += 1
+                    continue
+
+                text_chunks = chunk_text(cleaned_text)
+
+                if not text_chunks:
+                    stats["skipped"] += 1
+                    scan_complete = False
+                    stats["errors"].append({
+                        "page_id": page_id,
+                        "error": "Published page produced no valid chunks.",
+                    })
+                    continue
+
+                embedded_chunks = []
+
+                for text_chunk in text_chunks:
+                    embedding = generate_embedding(text_chunk)
+                    embedded_chunks.append((text_chunk, embedding))
+
+                save_document_with_chunks(
+                    bookstack_page_id=page_id,
                     title=title,
                     slug=slug,
                     url=url,
                     source_updated_at=source_updated_at,
+                    content_hash=content_hash,
                     bookstack_book_id=bookstack_book_id,
                     bookstack_chapter_id=bookstack_chapter_id,
                     book_slug=book_slug,
                     revision_count=revision_count,
+                    chunks=embedded_chunks,
                 )
 
-                if not metadata_exists:
-                    raise RuntimeError(
-                        "Document disappeared during metadata synchronization."
-                    )
+                stats["indexed"] += 1
 
-                stats["unchanged"] += 1
-                stats["metadata_updated"] += 1
-                continue
+                print(
+                    f"Indexed page {page_id}: {title} "
+                    f"({len(embedded_chunks)} chunks)"
+                )
 
-            text_chunks = chunk_text(cleaned_text)
+            except Exception as exc:
+                scan_complete = False
+                stats["failed"] += 1
+                stats["errors"].append({
+                    "page_id": page_id,
+                    "error": str(exc),
+                })
+                print(f"Failed to index page {page_id}: {exc}")
 
-            if not text_chunks:
-                stats["skipped"] += 1
-                continue
-
-            embedded_chunks = []
-
-            for text_chunk in text_chunks:
-                embedding = generate_embedding(text_chunk)
-                embedded_chunks.append((text_chunk, embedding))
-
-            save_document_with_chunks(
-                bookstack_page_id=int(page_id),
-                title=title,
-                slug=slug,
-                url=url,
-                source_updated_at=source_updated_at,
-                content_hash=content_hash,
-                bookstack_book_id=bookstack_book_id,
-                bookstack_chapter_id=bookstack_chapter_id,
-                book_slug=book_slug,
-                revision_count=revision_count,
-                chunks=embedded_chunks,
+        if scan_complete:
+            stats["deactivated"] += reconcile_missing_pages(
+                published_page_ids
             )
+            final_status = "completed"
+        else:
+            # A partial scan must not count as evidence of deletion.
+            reset_missing_scan_counts()
+            final_status = "partial"
 
-            stats["indexed"] += 1
+    except Exception as exc:
+        stats["failed"] += 1
+        stats["errors"].append({
+            "page_id": None,
+            "error": str(exc),
+        })
+        print(f"Synchronization failed: {exc}")
 
-            print(
-                f"Indexed page {page_id}: {title} "
-                f"({len(embedded_chunks)} chunks)"
-            )
-
-        except Exception as exc:
-            stats["failed"] += 1
+        try:
+            reset_missing_scan_counts()
+        except Exception as reset_exc:
             stats["errors"].append({
-                "page_id": page_id,
-                "error": str(exc),
+                "page_id": None,
+                "error": (
+                    "Could not reset missing-page counters after failure: "
+                    f"{reset_exc}"
+                ),
             })
 
-            print(f"Failed to index page {page_id}: {exc}")
+        final_status = "failed"
+
+    finally:
+        if run_id is not None:
+            try:
+                finish_sync_run(run_id, final_status, stats)
+            except Exception as exc:
+                stats["errors"].append({
+                    "page_id": None,
+                    "error": f"Could not finalize sync history: {exc}",
+                })
+                final_status = "failed"
+
+        release_sync_lock(lock_connection)
+
+    stats["status"] = final_status
+
+    print(
+        "BookStack synchronization finished: "
+        f"status={final_status}, "
+        f"discovered={stats['total']}, "
+        f"indexed={stats['indexed']}, "
+        f"unchanged={stats['unchanged']}, "
+        f"skipped={stats['skipped']}, "
+        f"failed={stats['failed']}, "
+        f"deactivated={stats['deactivated']}"
+    )
 
     return stats
 
