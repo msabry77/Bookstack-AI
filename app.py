@@ -1,5 +1,6 @@
 import json
 import hashlib
+import hmac
 from datetime import datetime
 import os
 import re
@@ -9,7 +10,7 @@ import pymysql
 import httpx
 from azure.identity import DefaultAzureCredential, get_bearer_token_provider
 from bs4 import BeautifulSoup
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Header
 from openai import AzureOpenAI
 from pydantic import BaseModel, Field
 
@@ -53,6 +54,21 @@ DB_USER = os.getenv("DB_USER", "bookstack_ai_app")
 DB_PASSWORD_FILE = os.getenv(
     "DB_PASSWORD_FILE",
     "/run/secrets/bookstack_ai_db_password",
+)
+
+BOOKSTACK_URL = os.getenv(
+    "BOOKSTACK_URL",
+    "http://bookstack",
+).rstrip("/")
+
+BOOKSTACK_SESSION_COOKIE = os.getenv(
+    "BOOKSTACK_SESSION_COOKIE",
+    "bookstack_session",
+)
+
+BOOKSTACK_INTERNAL_TOKEN_FILE = os.getenv(
+    "BOOKSTACK_INTERNAL_TOKEN_FILE",
+    "/run/secrets/bookstack_ai_internal_token",
 )
 
 def get_db_connection():
@@ -1129,12 +1145,31 @@ def generate_embedding(text: str) -> list[float]:
 
 def search_similar_chunks(
     query: str,
+    authorized_page_ids: set[int],
     limit: int = 5,
 ) -> list[dict[str, Any]]:
     """
     Hybrid retrieval using vector, FULLTEXT and exact-term search.
     Reciprocal Rank Fusion combines the three ranked result sets.
     """
+
+    if not authorized_page_ids:
+        return []
+
+    page_ids = sorted(authorized_page_ids)
+
+    if any(
+        not isinstance(page_id, int)
+        or isinstance(page_id, bool)
+        or page_id <= 0
+        for page_id in page_ids
+    ):
+        raise ValueError("Invalid authorized BookStack page IDs")
+
+    page_id_placeholders = ", ".join(
+        ["%s"] * len(page_ids)
+    )
+    page_id_params = tuple(page_ids)
 
     query_embedding = generate_embedding(query)
     candidate_limit = max(limit * 4, 30)
@@ -1211,10 +1246,15 @@ def search_similar_chunks(
                 INNER JOIN documents d
                     ON d.id = c.document_id
                 WHERE d.is_active = 1
+                    AND d.bookstack_page_id IN ({page_id_placeholders})
                 ORDER BY distance ASC
                 LIMIT %s
-                """,
-                (json.dumps(query_embedding), candidate_limit),
+                """.format(page_id_placeholders=page_id_placeholders),
+                (
+                    json.dumps(query_embedding),
+                    *page_id_params,
+                    candidate_limit,
+                ),
             )
             vector_rows = cursor.fetchall()
 
@@ -1242,10 +1282,16 @@ def search_similar_chunks(
                 WHERE d.is_active = 1
                     AND MATCH(c.chunk_text)
                         AGAINST (%s IN NATURAL LANGUAGE MODE)
+                    AND d.bookstack_page_id IN ({page_id_placeholders})
                 ORDER BY relevance DESC
                 LIMIT %s
-                """,
-                (query, query, candidate_limit),
+                """.format(page_id_placeholders=page_id_placeholders),
+                (
+                    query,
+                    query,
+                    *page_id_params,
+                    candidate_limit,
+                ),
             )
             fulltext_rows = cursor.fetchall()
 
@@ -1318,15 +1364,17 @@ def search_similar_chunks(
                         ON d.id = c.document_id
                     WHERE d.is_active = 1
                         AND ({' OR '.join(where_parts)})
+                        AND d.bookstack_page_id IN ({page_id_placeholders})
                     ORDER BY exact_matches DESC
                     LIMIT %s
-                """
+                """.format(page_id_placeholders=page_id_placeholders)
 
                 cursor.execute(
                     exact_sql,
                     tuple(
                         score_params
                         + where_params
+                        + list(page_id_params)
                         + [candidate_limit]
                     ),
                 )
@@ -2339,6 +2387,207 @@ ANSWER QUALITY:
 """
 
 
+def validate_internal_request(token: str | None) -> None:
+    """
+    Validate the private credential used by the BookStack theme route.
+    """
+
+    if not os.path.isfile(BOOKSTACK_INTERNAL_TOKEN_FILE):
+        raise HTTPException(
+            status_code=503,
+            detail="AI authentication is not configured",
+        )
+
+    try:
+        with open(
+            BOOKSTACK_INTERNAL_TOKEN_FILE,
+            "r",
+            encoding="utf-8",
+        ) as secret_file:
+            expected_token = secret_file.read().strip()
+    except OSError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="AI authentication is not configured",
+        ) from exc
+
+    if not expected_token:
+        raise HTTPException(
+            status_code=503,
+            detail="AI authentication is not configured",
+        )
+
+    if not token or not hmac.compare_digest(token, expected_token):
+        raise HTTPException(
+            status_code=401,
+            detail="Unauthorized AI request",
+        )
+
+
+async def get_authorized_bookstack_page_ids(
+    cookie_header: str | None,
+) -> set[int]:
+    """
+    Ask BookStack which pages the current session may access.
+
+    BookStack remains the authority for roles, inherited permissions,
+    entity permissions, and page draft visibility.
+    """
+
+    if not cookie_header or "\n" in cookie_header or "\r" in cookie_header:
+        raise HTTPException(
+            status_code=401,
+            detail="A valid BookStack session is required",
+        )
+
+    cookie_parts = [
+        part.strip()
+        for part in cookie_header.split(";")
+        if part.strip()
+    ]
+
+    session_cookies = [
+        part for part in cookie_parts
+        if part.partition("=")[0].strip() == BOOKSTACK_SESSION_COOKIE
+    ]
+
+    # The PHP route is expected to forward only the session cookie.
+    if len(cookie_parts) != 1 or len(session_cookies) != 1:
+        raise HTTPException(
+            status_code=401,
+            detail="A valid BookStack session is required",
+        )
+
+    headers = {
+        "Cookie": cookie_header,
+        "Accept": "application/json",
+    }
+
+    page_ids: set[int] = set()
+    offset = 0
+    expected_total = None
+    page_size = 500
+
+    try:
+        async with httpx.AsyncClient(
+            timeout=15.0,
+            follow_redirects=False,
+        ) as client:
+
+            while True:
+                response = await client.get(
+                    f"{BOOKSTACK_URL}/api/pages",
+                    params={
+                        "count": page_size,
+                        "offset": offset,
+                    },
+                    headers=headers,
+                )
+
+                if response.status_code == 401:
+                    raise HTTPException(
+                        status_code=401,
+                        detail="BookStack session expired or invalid",
+                    )
+
+                if response.status_code == 403:
+                    raise HTTPException(
+                        status_code=403,
+                        detail="BookStack API access is not permitted",
+                    )
+
+                if response.status_code != 200:
+                    raise HTTPException(
+                        status_code=503,
+                        detail="Unable to verify BookStack permissions",
+                    )
+
+                try:
+                    payload = response.json()
+                except ValueError as exc:
+                    raise HTTPException(
+                        status_code=503,
+                        detail="Invalid BookStack API response",
+                    ) from exc
+
+                if (
+                    not isinstance(payload, dict)
+                    or not isinstance(payload.get("data"), list)
+                    or not isinstance(payload.get("total"), int)
+                    or isinstance(payload.get("total"), bool)
+                    or payload["total"] < 0
+                ):
+                    raise HTTPException(
+                        status_code=503,
+                        detail="Invalid BookStack page listing",
+                    )
+
+                if expected_total is None:
+                    expected_total = payload["total"]
+                elif payload["total"] != expected_total:
+                    raise HTTPException(
+                        status_code=503,
+                        detail="BookStack page listing changed during authorization",
+                    )
+
+                rows = payload["data"]
+
+                if len(rows) > page_size:
+                    raise HTTPException(
+                        status_code=503,
+                        detail="Invalid BookStack page-listing page size",
+                    )
+
+                if not rows and offset < expected_total:
+                    raise HTTPException(
+                        status_code=503,
+                        detail="Incomplete BookStack page listing",
+                    )
+
+                for row in rows:
+                    if not isinstance(row, dict):
+                        raise HTTPException(
+                            status_code=503,
+                            detail="Invalid BookStack page entry",
+                        )
+
+                    page_id = row.get("id")
+
+                    if (
+                        not isinstance(page_id, int)
+                        or isinstance(page_id, bool)
+                        or page_id <= 0
+                    ):
+                        raise HTTPException(
+                            status_code=503,
+                            detail="Invalid BookStack page identifier",
+                        )
+
+                    page_ids.add(page_id)
+
+                offset += len(rows)
+
+                if offset >= expected_total:
+                    break
+
+                if offset > 1000000:
+                    raise HTTPException(
+                        status_code=503,
+                        detail="BookStack page listing exceeded safety limit",
+                    )
+
+    except HTTPException:
+        raise
+
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to verify BookStack permissions",
+        ) from exc
+
+    return page_ids
+
+
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {
@@ -2351,10 +2600,26 @@ async def health() -> dict[str, str]:
     "/chat",
     response_model=ChatResponse,
 )
-async def chat(request: ChatRequest) -> ChatResponse:
+async def chat(
+    request: ChatRequest,
+    internal_token: str | None = Header(
+        default=None,
+        alias="X-BookStack-AI-Internal-Token",
+    ),
+    cookie_header: str | None = Header(
+        default=None,
+        alias="Cookie",
+    ),
+) -> ChatResponse:
     """
-    Answer a question using BookStack documentation and Azure OpenAI.
+    Answer using only pages visible to the current BookStack user.
     """
+
+    validate_internal_request(internal_token)
+
+    authorized_page_ids = await get_authorized_bookstack_page_ids(
+        cookie_header
+    )
 
     message = request.message.strip()
 
@@ -2368,6 +2633,7 @@ async def chat(request: ChatRequest) -> ChatResponse:
          # Retrieve relevant chunks using semantic vector search.
         documents = search_similar_chunks(
             message,
+            authorized_page_ids=authorized_page_ids,
             limit=10,
         )
 

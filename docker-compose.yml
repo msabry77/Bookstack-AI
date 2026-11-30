@@ -1,18 +1,43 @@
-version: "3.9"
 
 services:
   bookstack-ai:
-    image: bookstack-ai:swarm
+    image: bookstack-ai:permission-v1.1
 
     environment:
       MCP_URL: "https://mcp.progressiosolutions.com/mcp"
       MCP_PROTOCOL_VERSION: "2025-06-18"
+
       AZURE_OPENAI_ENDPOINT: "https://wiki-prod.openai.azure.com/"
       AZURE_OPENAI_DEPLOYMENT: "gpt-4.1-mini"
+      AZURE_OPENAI_EMBEDDING_DEPLOYMENT: "text-embedding-3-small"
       AZURE_OPENAI_API_VERSION: "2025-01-01-preview"
+
+      DB_HOST: "mariadb"
+      DB_NAME: "bookstack_ai"
+      DB_PORT: "3306"
+      DB_USER: "bookstack_ai_app"
+      DB_PASSWORD_FILE: "/run/secrets/bookstack_ai_db_password"
+
+      BOOKSTACK_URL: "http://bookstack"
+      BOOKSTACK_SESSION_COOKIE: "bookstack_session"
+      BOOKSTACK_INTERNAL_TOKEN_FILE: "/run/secrets/bookstack_ai_internal_token"
+
+    secrets:
+      - source: bookstack_ai_db_password
+        target: bookstack_ai_db_password
+        uid: "0"
+        gid: "0"
+        mode: 0444
+
+      - source: bookstack_ai_internal_token
+        target: bookstack_ai_internal_token
+        uid: "0"
+        gid: "0"
+        mode: 0444
 
     networks:
       - bookstack-ai-internal
+      - bookstack-db
 
     deploy:
       replicas: 1
@@ -44,3 +69,14 @@ networks:
   bookstack-ai-internal:
     external: true
     name: bookstack-ai-internal
+
+  bookstack-db:
+    external: true
+    name: bookstack-db
+
+secrets:
+  bookstack_ai_db_password:
+    external: true
+
+  bookstack_ai_internal_token:
+    external: true
