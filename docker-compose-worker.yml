@@ -1,0 +1,63 @@
+version: "3.8"
+
+services:
+  sync-worker:
+    image: bookstack-ai:sync-v1.0.0
+    command: ["python", "sync_worker.py"]
+
+    environment:
+      AZURE_OPENAI_API_VERSION: "2025-01-01-preview"
+      AZURE_OPENAI_DEPLOYMENT: "gpt-4.1-mini"
+      AZURE_OPENAI_EMBEDDING_DEPLOYMENT: "text-embedding-3-small"
+      AZURE_OPENAI_ENDPOINT: "https://wiki-prod.openai.azure.com/"
+
+      DB_HOST: "mariadb"
+      DB_NAME: "bookstack_ai"
+      DB_PASSWORD_FILE: "/run/secrets/bookstack_ai_db_password"
+      DB_PORT: "3306"
+      DB_USER: "bookstack_ai_app"
+
+      MCP_PROTOCOL_VERSION: "2025-06-18"
+      MCP_URL: "https://mcp.progressiosolutions.com/mcp"
+
+      SYNC_INTERVAL_SECONDS: "600"
+      SYNC_LOG_LEVEL: "INFO"
+
+    secrets:
+      - source: bookstack_ai_db_password
+        target: bookstack_ai_db_password
+        uid: "0"
+        gid: "0"
+        mode: 0444
+
+    networks:
+      - bookstack-ai-internal
+      - bookstack-db
+
+    deploy:
+      replicas: 1
+
+      placement:
+        constraints:
+          - node.role == manager
+
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+        max_attempts: 5
+        window: 120s
+
+    stop_grace_period: 10s
+
+networks:
+  bookstack-ai-internal:
+    external: true
+    name: bookstack-ai-internal
+
+  bookstack-db:
+    external: true
+    name: bookstack-db
+
+secrets:
+  bookstack_ai_db_password:
+    external: true
